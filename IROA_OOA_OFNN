@@ -1,0 +1,565 @@
+# ofnn_manet.tcl
+# A readable, scholar-like NS-2 script implementing:
+#  - Cluster Head selection (IROA-like simplified),
+#  - OFNN (fuzzy - neural mapping) for Path Reliability Factor (PRF),
+#  - Osprey Optimization Algorithm (OOA) to tune OFNN weights,
+#  - Greedy PRF-based path selection (logged), while simulation uses AODV.
+#
+# Defaults and parameters taken from the uploaded paper (area 1000x1000, sim time 200s, speeds 5-25 m/s, packet sizes). See paper for details. :contentReference[oaicite:1]{index=1}
+#
+# Usage: ns ofnn_manet.tcl
+# Requirements: NS-2 compatible (2.34 / 2.35) with AODV available.
+# If you have AOMDV support, set $rtproto to "AOMDV" near the top.
+
+#############################################
+# ---------------- PARAMETERS --------------
+set val(nn)           50          ;# number of nodes (you can set 20..100)
+set val(x)            1000        ;# X dimension (m)
+set val(y)            1000        ;# Y dimension (m)
+set val(stop)         200.0       ;# simulation time (s)
+set val(maxspeed)     25.0        ;# max node speed (m/s) (paper uses 5-25 m/s)
+set val(minspeed)     5.0
+set val(traffic_on)   1
+set val(mac)          Mac/802_11
+set val(ifq)          Queue/DropTail/PriQueue
+set val(ll)           LL
+set val(ant)          Antenna/OmniAntenna
+set val(phy)          Phy/WirelessPhy
+set val(netif)        Phy/WirelessPhy
+set val(ifqLen)       50
+set val(seed)         3
+set val(adhocRadius)  250         ;# maximum TX range used for neighbor checks (paper: 250m)
+set packetSize        3000        ;# bytes (3 kb as paper)
+set helloSize         1000        ;# bytes (hello message size from paper)
+set rtproto           AODV        ;# use AODV by default; if you have AOMDV-enabled NS2 set "AOMDV"
+set traceFile         "ofnn_tr.tr"
+set namfile           "ofnn_manet.nam"
+
+# OFNN / OOA parameters (small sizes to be fast)
+set ofnn_num_rules    27          ;# for 3 inputs with 3 linguistic levels each (Low,Med,High) => 3^3=27 rules
+set osprey_pop        12          ;# small population for OOA (increase for better tuning)
+set osprey_iters      30          ;# iterations for OOA
+set rabbit_pop        10          ;# population for IROA-like CH selection
+set CH_count          [expr int($val(nn)/10)] ;# desired number of CHs (heuristic), e.g., 1 CH per 10 nodes
+
+#############################################
+# --------------- SETUP NS -----------------
+set ns [new Simulator]
+
+# trace and nam
+set tf [open $traceFile w]
+$ns trace-all $tf
+set nf [open $namfile w]
+$ns namtrace-all $nf
+
+# Create topology
+set topo [new Topography]
+$topo load_flatgrid $val(x) $val(y)
+
+# God object for wireless
+create-god $val(nn)
+
+# Create nodes
+proc create_nodes { ns n val } {
+    for {set i 0} {$i < $n} {incr i} {
+        set node_($i) [$ns node]
+        $node_($i) random-motion 0
+        $node_($i) set X_ [expr rand()*$val(x)]
+        $node_($i) set Y_ [expr rand()*$val(y)]
+        $node_($i) set Z_ 0.0
+        # store simple properties
+        set energy($i) 100.0 ;# initial energy (J) - heuristic
+        set neigh_list($i) {}
+    }
+}
+# We'll use a global mapping arrays in TCL
+array set nodepos {}
+
+# Helper: Euclidean distance
+proc dist {x1 y1 x2 y2} {
+    expr sqrt((($x1)-($x2))**2 + (($y1)-($y2))**2)
+}
+
+# Random waypoint helper (setdest script generation)
+proc setdest_gen { ns n x y minspeed maxspeed stoptime } {
+    for {set i 0} {$i < $n} {incr i} {
+        # schedule multiple setdest moves for node i
+        set t 0.0
+        while {$t < $stoptime} {
+            set nx [expr int(rand()*$x)]
+            set ny [expr int(rand()*$y)]
+            set sp [expr $minspeed + rand()*($maxspeed - $minspeed)]
+            $ns at $t "$node_($i) setdest $nx $ny $sp"
+            set t [expr $t + (5 + rand()*10)] ;# change destination every 5-15s
+        }
+    }
+}
+
+# Because we are coding in TCL, create nodes via the ns node command properly:
+for {set i 0} {$i < $val(nn)} {incr i} {
+    set node_($i) [$ns node]
+    # place nodes randomly in the field
+    set rx [expr rand()*$val(x)]
+    set ry [expr rand()*$val(y)]
+    $node_($i) set X_ $rx
+    $node_($i) set Y_ $ry
+    $node_($i) set Z_ 0.0
+    set nodepos($i) "$rx $ry"
+    # initial energies
+    set energy($i) 100.0
+    set neigh_list($i) {}
+}
+
+# mobility (random waypoint style) using setdest scheduling
+for {set i 0} {$i < $val(nn)} {incr i} {
+    set t 0.0
+    while {$t < $val(stop)} {
+        set nx [expr int(rand()*$val(x))]
+        set ny [expr int(rand()*$val(y))]
+        set sp [expr $val(minspeed) + rand()*($val(maxspeed) - $val(minspeed))]
+        $ns at $t "$node_($i) setdest $nx $ny $sp"
+        set t [expr $t + (5 + rand()*10)]
+    }
+}
+
+# Simple neighbor discovery using distance threshold (simulate HELLO exchanges)
+proc discover_neighbors { nn txrange } {
+    global nodepos neigh_list
+    for {set i 0} {$i < $nn} {incr i} {
+        set neigh_list($i) {}
+    }
+    for {set i 0} {$i < $nn} {incr i} {
+        foreach pos1 [split $nodepos($i) " "] { set x1 $pos1; set y1 [lindex [split $nodepos($i) " "] 1] }
+        for {set j 0} {$j < $nn} {incr j} {
+            if {$i == $j} continue
+            foreach pos2 [split $nodepos($j) " "] { set x2 $pos2; set y2 [lindex [split $nodepos($j) " "] 1] }
+            set d [expr sqrt(($x1-$x2)**2 + ($y1-$y2)**2)]
+            if {$d <= $txrange} {
+                lappend neigh_list($i) $j
+            }
+        }
+    }
+}
+
+# Estimate Link Expiration Time (LET) between two nodes using positions and assumed speeds (simple heuristic)
+proc estimate_LET { i j } {
+    # very simplified: LET inversely proportional to relative speed; we get 0..large
+    # For simplicity we assume average relative speed of 10 m/s if moving; you can refine by tracking movement vectors.
+    set relspeed 10.0
+    global nodepos
+    foreach p1 [split $nodepos($i) " "] { set x1 $p1; set y1 [lindex [split $nodepos($i) " "] 1] }
+    foreach p2 [split $nodepos($j) " "] { set x2 $p2; set y2 [lindex [split $nodepos($j) " "] 1] }
+    set d [expr sqrt(($x1-$x2)**2 + ($y1-$y2)**2)]
+    if {$relspeed <= 0.001} { return 1000.0 }
+    return [expr $d / $relspeed] ;# seconds
+}
+
+##########################
+# -------- IROA (simplified) ----------
+# We'll implement a simple IROA-like metaheuristic to choose CH_count cluster heads.
+# Fitness for a node considers:
+#   - degree (number of neighbours): prefer higher
+#   - residual energy: prefer higher
+#   - average LET to neighbours: prefer longer
+#   - squared distance to neighbours (we prefer lower average distance)
+# Weighted sum -> higher fitness -> candidate for CH.
+#
+proc iroa_select_CHs { nn txrange CH_count iter pop } {
+    global neigh_list energy
+    # first perform neighbor discovery (on current positions)
+    discover_neighbors $nn $txrange
+    # prepare population: each rabbit is a candidate node index
+    array set fitness {}
+    for {set i 0} {$i < $nn} {incr i} {
+        # compute metrics
+        set deg [llength $neigh_list($i)]
+        set E $energy($i)
+        # avg LET
+        set sumLET 0.0
+        set cnt 0
+        foreach nbr $neigh_list($i) {
+            set let [estimate_LET $i $nbr]
+            set sumLET [expr $sumLET + $let]
+            incr cnt
+        }
+        if {$cnt == 0} { set avgLET 0.1 } else { set avgLET [expr $sumLET / $cnt] }
+        # avg dist squared
+        set sumd 0.0
+        set cnt2 0
+        foreach nbr $neigh_list($i) {
+            # positions:
+            set p1 [split $::nodepos($i) " "]; set x1 [lindex $p1 0]; set y1 [lindex $p1 1]
+            set p2 [split $::nodepos($nbr) " "]; set x2 [lindex $p2 0]; set y2 [lindex $p2 1]
+            set d [expr sqrt(($x1-$x2)**2 + ($y1-$y2)**2)]
+            set sumd [expr $sumd + $d*$d]
+            incr cnt2
+        }
+        if {$cnt2 == 0} { set avgd2 1.0 } else { set avgd2 [expr $sumd / $cnt2] }
+        # fitness combination (weights heuristic)
+        set fit [expr  (0.35*$deg) + (0.35*($E)) + (0.2*$avgLET) - (0.1*$avgd2)]
+        set fitness($i) $fit
+    }
+    # choose top CH_count nodes by fitness
+    set arr {}
+    foreach k [array names fitness] {
+        lappend arr [list $k $fitness($k)]
+    }
+    # sort arr by fitness desc
+    set sorted [lsort -index 1 -integer -decreasing $arr]
+    set CHs {}
+    set i 0
+    foreach pair $sorted {
+        if {$i >= $CH_count} break
+        lappend CHs [lindex $pair 0]
+        incr i
+    }
+    return $CHs
+}
+
+##########################
+# ---------- OFNN Implementation ----------
+# 4 layers:
+#  - L1: inputs z1 (NND), z2 (PSF), z3 (LET)
+#  - L2: Gaussian membership functions for each of 3 linguistic levels (Low, Med, High). We'll make centers and sigmas
+#  - L3: rules: each rule node is product of memberships (AND)
+#  - L4: output = sum_{n} d_n * rule_n + d0
+#
+# We'll implement:
+#  - ofnn_prf(inputs, params): returns PRF
+#  - params contain: centers & sigmas for mf (we'll fixed them), and weights d_n + bias d0
+#
+proc gaussmf {x c sigma} {
+    # exp( - (x-c)^2 / sigma^2 )
+    set diff [expr ($x-$c)]
+    set denom [expr $sigma*$sigma]
+    return [expr exp(-($diff*$diff)/$denom)]
+}
+
+# Build list of linguistic values mapping (for each input we have 3 centers)
+# We'll assume normalized inputs in [0..1] for simplicity (we normalize NND, PSF, LET before passing)
+proc build_default_mfs {} {
+    # mfs: for each input (0..2) we store centers for Low, Med, High and sigma
+    # centers: Low=0.2, Med=0.5, High=0.8 ; sigma=0.18
+    set mfs {}
+    for {set i 0} {$i < 3} {incr i} {
+        set centers {0.2 0.5 0.8}
+        set sigma 0.18
+        lappend mfs [list $centers $sigma]
+    }
+    return $mfs
+}
+
+# OFNN PRF function: inputs raw then normalized
+proc ofnn_prf { z1 z2 z3 params } {
+    # z1 = NND (distance) -> smaller is better -> we invert after normalizing
+    # z2 = PSF (0..1), bigger is better
+    # z3 = LET (seconds) -> higher is better
+    set mfs [lindex $params 0]
+    set dweights [lindex $params 1] ;# list of d0,d1,d2,...dN
+    # normalize inputs:
+    # NND: assume max tx range = 250 => normalize distance to [0,1] by /250 then invert so that closer => higher
+    set normNND [expr {1.0 - min(1.0, $z1)}] ;# here we assume caller already normalized to 0..1 for simplicity
+    set normPSF $z2
+    set normLET $z3
+    set inputs [list $normNND $normPSF $normLET]
+    # compute mfs for each input
+    set rulevals {}
+    # 3 inputs each with 3 labels = 27 rules
+    for {set a 0} {$a < 3} {incr a} {
+        for {set b 0} {$b < 3} {incr b} {
+            for {set c 0} {$c < 3} {incr c} {
+                # membership values
+                set cent_sigma0 [lindex $mfs 0]
+                set centers0 [lindex $cent_sigma0 0]
+                set sigma0 [lindex $cent_sigma0 1]
+                set m0 [gaussmf [lindex $inputs 0] [lindex $centers0 $a] $sigma0]
+                set cent_sigma1 [lindex $mfs 1]
+                set centers1 [lindex $cent_sigma1 0]
+                set sigma1 [lindex $cent_sigma1 1]
+                set m1 [gaussmf [lindex $inputs 1] [lindex $centers1 $b] $sigma1]
+                set cent_sigma2 [lindex $mfs 2]
+                set centers2 [lindex $cent_sigma2 0]
+                set sigma2 [lindex $cent_sigma2 1]
+                set m2 [gaussmf [lindex $inputs 2] [lindex $centers2 $c] $sigma2]
+                # rule value = product (AND)
+                set rv [expr {$m0 * $m1 * $m2}]
+                lappend rulevals $rv
+            }
+        }
+    }
+    # output = sum d_n * rulevals[n] + d0
+    set out 0.0
+    set idx 1
+    set d0 [lindex $dweights 0]
+    set out $d0
+    foreach rv $rulevals {
+        set dn [lindex $dweights $idx]
+        set out [expr {$out + $dn * $rv}]
+        incr idx
+    }
+    # PRF bound to [0,1] via sigmoid-ish clamp
+    if {$out < 0.0} { set out 0.0 }
+    if {$out > 1.0} { set out 1.0 }
+    return $out
+}
+
+# helper: min, max because TCL older versions maybe missing
+proc min {a b} { if {$a < $b} { return $a } else { return $b } }
+proc max {a b} { if {$a > $b} { return $a } else { return $b } }
+
+##########################
+# ---------- Osprey Optimization (OOA) ----------
+# We implement a small OOA to tune the OFNN weights d0..dN to maximize average PRF for sample flows.
+# Each osprey is a candidate list of weights (d0..dN). Fitness is average PRF on a small set of sample paths.
+#
+proc osprey_optimize { sample_flows params pop iter } {
+    # sample_flows: list of {src dst path_candidate_list}, but for speed we will evaluate fitness based on node pair input metrics
+    set mfs [lindex $params 0]
+    set num_rules 27
+    set D [expr $num_rules + 1] ;# d0..dN
+    # initialize population
+    set population {}
+    for {set i 0} {$i < $pop} {incr i} {
+        # random weights small range -1..1
+        set w {}
+        for {set j 0} {$j < $D} {incr j} {
+            lappend w [expr -1.0 + rand()*2.0]
+        }
+        lappend population $w
+    }
+    # fitness eval function
+    proc fitness_of { w sample_flows mfs } {
+        set sumprf 0.0
+        set cnt 0
+        foreach pair $sample_flows {
+            set src [lindex $pair 0]
+            set dst [lindex $pair 1]
+            # compute simple input metrics between src and dst: NND(normalized), PSF (use RSSI heuristic), LET normalized
+            # We will reuse estimate_LET and nodepos global
+            global nodepos
+            set p1 [split $nodepos($src) " "]; set x1 [lindex $p1 0]; set y1 [lindex $p1 1]
+            set p2 [split $nodepos($dst) " "]; set x2 [lindex $p2 0]; set y2 [lindex $p2 1]
+            set d [expr sqrt(($x1-$x2)**2 + ($y1-$y2)**2)]
+            set NNDnorm [expr {min(1.0, $d/250.0)}]
+            set NNDnorm_inv [expr {1.0 - $NNDnorm}]
+            # PSF: use an ad-hoc RSSI estimate: RSSI ~ 1/d^2 (normalized)
+            if {$d < 1.0} { set d 1.0 }
+            set rssi [expr {1.0/($d*$d)}]
+            # normalize rssi heuristically to 0..1 (very rough)
+            set psfnorm [expr {min(1.0, $rssi*10000.0)}]
+            set let [estimate_LET $src $dst]
+            # normalize LET to 0..1 using a cap (cap=30s typical)
+            set letnorm [expr {min(1.0, $let/30.0)}]
+            # compute PRF with current params using ofnn_prf: but ofnn expects normalized inputs 0..1 for simplicity
+            set ofnn_params [list $mfs $w]
+            set prf [ofnn_prf $NNDnorm_inv $psfnorm $letnorm $ofnn_params]
+            set sumprf [expr $sumprf + $prf]
+            incr cnt
+        }
+        if {$cnt == 0} return 0.0
+        return [expr $sumprf / $cnt]
+    }
+
+    # OOA main loop - simplified: we do random perturbation + adoption if better (works as simple metaheuristic)
+    set best_w {}
+    set best_fit -99999
+    for {set it 0} {$it < $iter} {incr it} {
+        for {set i 0} {$i < $pop} {incr i} {
+            set w [lindex $population $i]
+            set fit [fitness_of $w $sample_flows $mfs]
+            if {$fit > $best_fit} {
+                set best_fit $fit
+                set best_w $w
+            }
+        }
+        # update each member toward the best with some randomness (mix exploration + exploitation)
+        for {set i 0} {$i < $pop} {incr i} {
+            set w [lindex $population $i]
+            set neww {}
+            foreach (wval bval) [list $w $best_w] {
+                # this inner loop is awkward in pure TCL; instead use index loop
+                break
+            }
+            for {set j 0} {$j < $D} {incr j} {
+                set wj [lindex $w $j]
+                set bj [lindex $best_w $j]
+                # move a bit toward best and add random step scaled by (1 - it/iter)
+                set alpha [expr 0.6 + 0.4*rand()]
+                set step [expr (rand() - 0.5) * (1.0 - $it*1.0/$iter) * 0.5]
+                set nwj [expr $wj + $alpha*($bj - $wj) + $step]
+                # clamp
+                if {$nwj < -5.0} { set nwj -5.0 }
+                if {$nwj > 5.0}  { set nwj 5.0 }
+                lappend neww $nwj
+            }
+            set population($i) $neww
+            set population [lreplace $population $i $i $neww]
+        }
+    }
+    return [list $best_w $best_fit]
+}
+
+##########################
+# ---------- Greedy PRF path selection ----------
+# Build a path from src to dst by repeatedly choosing neighbour with highest PRF until destination or max hops
+proc greedy_prf_path { src dst params maxhops } {
+    global neigh_list
+    set path [list $src]
+    set cur $src
+    for {set hop 0} {$hop < $maxhops} {incr hop} {
+        if {$cur == $dst} break
+        set candidates $neigh_list($cur)
+        if {[llength $candidates] == 0} break
+        set best -1; set bestprf -9999
+        foreach nbr $candidates {
+            if {[lsearch -exact $path $nbr] >= 0} continue ;# avoid cycles
+            # compute PRF between cur and nbr (use OFNN)
+            # Build normalized inputs similar to osprey fitness
+            global nodepos
+            set p1 [split $nodepos($cur) " "]; set x1 [lindex $p1 0]; set y1 [lindex $p1 1]
+            set p2 [split $nodepos($nbr) " "]; set x2 [lindex $p2 0]; set y2 [lindex $p2 1]
+            set d [expr sqrt(($x1-$x2)**2 + ($y1-$y2)**2)]
+            set NNDnorm [expr {min(1.0, $d/250.0)}]
+            set NNDnorm_inv [expr {1.0 - $NNDnorm}]
+            if {$d < 1.0} { set d 1.0 }
+            set rssi [expr {1.0/($d*$d)}]
+            set psfnorm [expr {min(1.0, $rssi*10000.0)}]
+            set let [estimate_LET $cur $nbr]
+            set letnorm [expr {min(1.0, $let/30.0)}]
+            set prf [ofnn_prf $NNDnorm_inv $psfnorm $letnorm $params]
+            if {$prf > $bestprf} {
+                set bestprf $prf
+                set best $nbr
+            }
+        }
+        if {$best == -1} break
+        lappend path $best
+        set cur $best
+        if {$cur == $dst} break
+    }
+    return $path
+}
+
+##########################
+# ---------- Setup simulation traffic (AODV) ----------
+# We'll configure a small number of flows (for example 5 random pairs), setup UDP CBR between them,
+# let AODV build routes; we will also compute the greedy PRF path for logging and comparison.
+
+# configure ns for wireless (we use default node objects above, but configure global settings)
+$ns node-config -adhocRouting $rtproto \
+                 -llType $val(ll) \
+                 -macType $val(mac) \
+                 -ifqType $val(ifq) \
+                 -ifqLen $val(ifqLen) \
+                 -antType $val(ant) \
+                 -propType $val(netif) \
+                 -phyType $val(phy) \
+                 -channelType Channel/WirelessChannel \
+                 -topoInstance $topo \
+                 -agentTrace ON \
+                 -routerTrace ON \
+                 -macTrace OFF
+
+# create sample flows (say 6 flows)
+set flows 6
+set flow_pairs {}
+for {set f 0} {$f < $flows} {incr f} {
+    set s [expr int(rand()*$val(nn))]
+    set d [expr int(rand()*$val(nn))]
+    while {$d == $s} { set d [expr int(rand()*$val(nn))] }
+    lappend flow_pairs [list $s $d]
+}
+
+# Run initial neighbor discovery to build neighbor lists for the initial positions
+discover_neighbors $val(nn) $val(adhocRadius)
+
+# Prepare OFNN mfs, and initial random weights for OOA starting point
+set mfs [build_default_mfs]
+# make sample flows list for OOA optimization (we'll reuse flow_pairs)
+set sample_pairs $flow_pairs
+set params [list $mfs {}]
+# initial random weights (d0..d27)
+set D [expr 27 + 1]
+set initial_weights {}
+for {set i 0} {$i < $D} {incr i} { lappend initial_weights [expr -0.5 + rand()*1.0] }
+set params [list $mfs $initial_weights]
+
+# Run simplified OOA to tune the weights so OFNN gives better PRF for sample flows
+puts "Running Osprey optimization (this is a light-weight run to get usable weights)..."
+set osprey_result [osprey_optimize $sample_pairs $params $osprey_pop $osprey_iters]
+set best_weights [lindex $osprey_result 0]
+set best_fit [lindex $osprey_result 1]
+puts "OOA done. best fitness = $best_fit"
+
+set ofnn_params [list $mfs $best_weights]
+
+# Now run IROA to select CHs
+set CHs [iroa_select_CHs $val(nn) $val(adhocRadius) $CH_count 40 $rabbit_pop]
+puts "Selected CHs: $CHs"
+
+# For each flow, compute greedy PRF path (logged)
+set chosen_paths {}
+foreach pair $flow_pairs {
+    set s [lindex $pair 0]
+    set d [lindex $pair 1]
+    set path [greedy_prf_path $s $d $ofnn_params 20]
+    puts "Logical PRF path for $s -> $d : $path"
+    lappend chosen_paths [list $s $d $path]
+}
+
+# Set up traffic (UDP/CBR) between flow pairs (sim uses AODV routing)
+set start_time 5.0
+set stop_time [expr $val(stop) - 2.0]
+set pktrate 4 ;# packets per second (tweak as needed)
+
+set flow_id 0
+foreach pair $flow_pairs {
+    set s [lindex $pair 0]
+    set d [lindex $pair 1]
+    set udp_( $flow_id ) [new Agent/UDP]
+    $ns attach-agent $node_($s) $udp_( $flow_id )
+    set null_( $flow_id ) [new Agent/Null]
+    $ns attach-agent $node_($d) $null_( $flow_id )
+    $ns connect $udp_( $flow_id ) $null_( $flow_id )
+    set cbr_( $flow_id ) [new Application/Traffic/CBR]
+    $cbr_( $flow_id ) set packetSize_ $packetSize
+    $cbr_( $flow_id ) set interval_ [expr 1.0 / $pktrate]
+    $cbr_( $flow_id ) set random_ 0
+    $cbr_( $flow_id ) attach-agent $udp_( $flow_id )
+    $ns at $start_time "$cbr_( $flow_id ) start"
+    $ns at $stop_time "$cbr_( $flow_id ) stop"
+    incr flow_id
+}
+
+# Schedule periodic neighbor rediscovery and CH re-selection to simulate dynamics (every 20s)
+proc periodic_updates { ns interval } {
+    global val nodepos
+    # update nodepos (read current positions from node objects)
+    for {set i 0} {$i < $::val(nn)} {incr i} {
+        set x [$::node_($i) set X_]
+        set y [$::node_($i) set Y_]
+        set nodepos($i) "$x $y"
+    }
+    # rediscover neighbours
+    discover_neighbors $::val(nn) $::val(adhocRadius)
+    # you may call iroa_select_CHs again here to reselect CHs; left out for simplicity
+    $ns at [expr [clock seconds] + $interval] "periodic_updates $ns $interval"
+}
+
+# schedule once at t=1.0
+$ns at 1.0 "periodic_updates $ns 20.0"
+
+# finish
+$ns at $val(stop) "finish"
+
+proc finish {} {
+    global ns tf nf traceFile namfile
+    puts "Simulation finished. Trace -> $traceFile , NAM -> $namfile"
+    $ns flush-trace
+    close $tf
+    close $nf
+    exit 0
+}
+
+puts "Starting simulation (ns $val(stop)s)..."
+$ns run
