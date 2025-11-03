@@ -1,0 +1,136 @@
+
+# Title: NS2 Simulation Script for OFNN-based Topology Control
+
+# Define Simulator
+set ns [new Simulator]
+
+# Open Trace & NAM Files
+set tracefile [open ofnn_trace.tr w]
+$ns trace-all $tracefile
+set namfile [open ofnn_simulation.nam w]
+$ns namtrace-all-wireless $namfile 1000 1000
+
+# Define Topography
+set topo [new Topography]
+$topo load_flatgrid 1000 1000
+
+# Define General Parameters
+set val(chan) Channel/WirelessChannel     ;# Channel Type
+set val(prop) Propagation/TwoRayGround    ;# Radio-Propagation Model
+set val(netif) Phy/WirelessPhy            ;# Network Interface Type
+set val(mac) Mac/802_11                   ;# MAC Type
+set val(ifq) Queue/DropTail/PriQueue      ;# Interface Queue Type
+set val(ll) LL                            ;# Link Layer Type
+set val(ant) Antenna/OmniAntenna          ;# Antenna Model
+set val(ifqlen) 50                        ;# Max packet in IFQ
+set val(nn) 50                            ;# Number of Nodes
+set val(rp) AOMDV                         ;# Routing Protocol
+set val(x) 1000                           ;# X dimension
+set val(y) 1000                           ;# Y dimension
+set val(stop) 200                         ;# Simulation Time
+
+# Configure Wireless Nodes
+$ns node-config -adhocRouting $val(rp) \
+                -llType $val(ll) \
+                -macType $val(mac) \
+                -ifqType $val(ifq) \
+                -ifqLen $val(ifqlen) \
+                -antType $val(ant) \
+                -propType $val(prop) \
+                -phyType $val(netif) \
+                -channelType $val(chan) \
+                -topoInstance $topo \
+                -agentTrace ON \
+                -routerTrace ON \
+                -macTrace ON
+
+# Create Nodes
+for {set i 0} {$i < $val(nn)} {incr i} {
+    set node_($i) [$ns node]
+    $node_($i) set X_ [expr rand()*$val(x)]
+    $node_($i) set Y_ [expr rand()*$val(y)]
+    $node_($i) set Z_ 0.0
+}
+
+
+# Function: Cluster Formation using IROA (Pseudo)
+
+proc IROA_cluster_selection {nodes} {
+    # This section represents Improved Rabbit Optimization
+    # (Implement in C++ extension for actual performance)
+    puts ">> Running IROA for Cluster Head Selection..."
+    foreach n $nodes {
+        # Assign random cluster heads for now (placeholder)
+        set randCH [expr int(rand()*[llength $nodes])]
+        set chNode [lindex $nodes $randCH]
+        puts "Node $chNode selected as Cluster Head"
+    }
+}
+
+
+# Function: Path Reliability Estimation (OFNN Model)
+
+proc OFNN_reliability_estimation {src dst} {
+    # Placeholder for Neuro-Fuzzy logic
+    # Input parameters: NND, PS, LET
+    # Output: PRF (Path Reliability Factor)
+    set reliability [expr rand()]
+    puts ">> Estimated Path Reliability (PRF): $reliability"
+    return $reliability
+}
+
+
+# Function: Parameter Optimization using OOA
+
+proc OOA_optimization {} {
+    # Placeholder for Osprey Optimization
+    # Adjusts weight parameters of OFNN
+    puts ">> Optimizing OFNN parameters using OOA..."
+}
+
+# --------------------------------------------------------------
+# Communication Setup
+# --------------------------------------------------------------
+set udp0 [new Agent/UDP]
+set null0 [new Agent/Null]
+$ns attach-agent $node_(0) $udp0
+$ns attach-agent $node_(10) $null0
+$ns connect $udp0 $null0
+
+set cbr0 [new Application/Traffic/CBR]
+$cbr0 set packetSize_ 512
+$cbr0 set interval_ 0.1
+$cbr0 attach-agent $udp0
+
+# --------------------------------------------------------------
+# Scheduling Events
+# --------------------------------------------------------------
+# Step 1: Cluster Head Selection
+$ns at 0.5 "IROA_cluster_selection [array get node_]"
+
+# Step 2: Parameter Optimization
+$ns at 1.0 "OOA_optimization"
+
+# Step 3: Data Transmission via Most Reliable Path
+$ns at 1.5 "set prf [OFNN_reliability_estimation $node_(0) $node_(10)]"
+
+# Step 4: Start CBR Transmission
+$ns at 2.0 "$cbr0 start"
+$ns at $val(stop) "finish"
+
+# --------------------------------------------------------------
+# Finish Procedure
+# --------------------------------------------------------------
+proc finish {} {
+    global ns tracefile namfile
+    $ns flush-trace
+    close $tracefile
+    close $namfile
+    puts "Simulation Completed. Open NAM or trace file for results."
+    exec nam ofnn_simulation.nam &
+    exit 0
+}
+
+# Run Simulation
+puts "Starting OFNN-based MANET Simulation..."
+$ns run
